@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# tenun-pm — process manager untuk aplikasi Tenun (ala PM2).
+#   tenun-pm start <skrip.tenun> [--name N] [--cwd DIR] [--port P] [--env K=V] [--no-restart]
+#   tenun-pm stop|restart|delete|info <nama|all>
+#   tenun-pm list | logs <nama> [-f] [--lines N]
+#   tenun-pm save | resurrect | startup
+set -euo pipefail
+
+PM_HOME="${TENUN_PM_HOME:-$HOME/.tenun-pm}"
+APPS="$PM_HOME/apps"; PIDS="$PM_HOME/pids"; LOGS="$PM_HOME/logs"
+DUMP="$PM_HOME/dump.list"
+TENUN_BIN="${TENUN_BIN:-tenun}"
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+
+mkdir -p "$APPS" "$PIDS" "$LOGS"
+
+die() { echo "error: $*" >&2; exit 1; }
+have_bin() { command -v "$TENUN_BIN" >/dev/null 2>&1 || [ -x "$TENUN_BIN" ]; }
+
+# ---- util ----
+slug() { echo "$1" | tr -c 'a-zA-Z0-9._-' '-' | sed 's/-\+/-/g;s/^-//;s/-$//'; }
+alive() { local p="$1"; [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+conf_get() { sed -n "s/^$2=//p" "$APPS/$1.conf" 2>/dev/null | head -1; }
+child_pid() { cat "$PIDS/$1.child" 2>/dev/null || true; }
+super_pid() { cat "$PIDS/$1.super" 2>/dev/null || true; }
+now() { date +%s; }
+
+app_status() { # echo: running|stopped|errored
+  local n="$1"
+  if [ -f "$PIDS/$n.errored" ]; then echo errored; return; fi
+  if alive "$(super_pid "$n")"; then echo running; else echo stopped; fi
+}
+
+# ---- supervisor (proses tersembunyi, dipanggil oleh start) ----
+supervise() {
+  local n="$1"
+  local script cwd autorestart port envs
+  script="$(conf_get "$n" script)"
+  cwd="$(conf_get "$n" cwd)"
+  autorestart="$(conf_get "$n" autorestart)"
+  port="$(conf_get "$n" port)"
+  envs="$(conf_get "$n" env)"
+
+  echo "$$" > "$PIDS/$n.super"
+  rm -f "$PIDS/$n.stop" "$PIDS/$n.errored"
+  date +%s > "$PIDS/$n.started"
+  echo 0 > "$PIDS/$n.restarts"
+
+  # Hentikan bersih saat di-TERM: matikan anak lalu keluar (tanpa restart).
+  trap 'touch "$PIDS/$n.stop"; cp=$(cat "$PIDS/'"$n"'.child" 2>/dev/null||true); [ -n "$cp" ] && kill "$cp" 2>/dev/null; exit 0' TERM INT
+
+  local restarts=0 fails=0
+  while true; do
+    [ -f "$PIDS/$n.stop" ] && break
+    local t0; t0=$(now)
+    (
+      cd "$cwd" 2>/dev/null || cd /
+      [ -n "$port" ] && export TENUN_PORT="$port"
+      # env tambahan: "K1=V1;K2=V2"
+      if [ -n "$envs" ]; then
+        IFS=';' read -ra kv <<< "$envs"
+        for e in "${kv[@]}"; do [ -n "$e" ] && export "$e"; done
+      fi
+      exec "$TENUN_BIN" "$script"
+    ) >>"$LOGS/$n-out.log" 2>>"$LOGS/$n-err.log" &
+    local cp=$!
+    echo "$cp" > "$PIDS/$n.child"
+    wait "$cp" 2>/dev/null || true
+    local code=$?
+    rm -f "$PIDS/$n.child"
+
+    [ -f "$PIDS/$n.stop" ] && break
+    [ "$autorestart" != "1" ] && break
+
+    # Penjaga flapping: bila mati <2s, hitung kegagalan; 5x berturut -> errored.
+    local dt=$(( $(now) - t0 ))
+    if [ "$dt" -lt 2 ]; then fails=$((fails+1)); else fails=0; fi
+    if [ "$fails" -ge 5 ]; then
+      echo "[tenun-pm] $n flapping (mati cepat 5x), berhenti." >>"$LOGS/$n-err.log"
+      touch "$PIDS/$n.errored"; break
+    fi
+    restarts=$((restarts+1)); echo "$restarts" > "$PIDS/$n.restarts"
+    echo "[tenun-pm] $n keluar (kode $code), restart #$restarts" >>"$LOGS/$n-out.log"
+    sleep 1
+  done
+  rm -f "$PIDS/$n.super" "$PIDS/$n.stop"
+}
+
+# ---- perintah ----
+cmd_start() {
+  local script="" name="" cwd="" port="" envs="" autorestart=1
+  script="${1:-}"; shift || true
+  [ -n "$script" ] || die "pakai: tenun-pm start <skrip.tenun> [opsi]"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name) name="$2"; shift 2;;
+      --cwd) cwd="$2"; shift 2;;
+      --port) port="$2"; shift 2;;
+      --env) envs="${envs:+$envs;}$2"; shift 2;;
+      --no-restart) autorestart=0; shift;;
+      *) die "opsi tak dikenal: $1";;
+    esac
+  done
+  have_bin || die "biner tenun tak ditemukan (set TENUN_BIN atau pasang tenun)"
+  [ -n "$cwd" ] || cwd="$(pwd)"
+  [ -f "$cwd/$script" ] || [ -f "$script" ] || echo "  peringatan: $script tak ditemukan di $cwd"
+  [ -n "$name" ] || name="$(slug "$(basename "$script" .tenun)")"
+  name="$(slug "$name")"
+
+  if [ "$(app_status "$name")" = "running" ]; then
+    die "app '$name' sudah jalan (pakai: tenun-pm restart $name)"
+  fi
+
+  cat > "$APPS/$name.conf" <<CONF
+name=$name
+script=$script
+cwd=$cwd
+port=$port
+env=$envs
+autorestart=$autorestart
+CONF
+
+  # Jalankan supervisor terlepas dari terminal.
+  if command -v setsid >/dev/null 2>&1; then
+    setsid bash "$SELF" __supervise "$name" </dev/null >/dev/null 2>&1 &
+  else
+    nohup bash "$SELF" __supervise "$name" </dev/null >/dev/null 2>&1 &
+  fi
+  sleep 1
+  if [ "$(app_status "$name")" = "running" ]; then
+    echo "  [tenun-pm] '$name' jalan (pid $(child_pid "$name"), cwd $cwd${port:+, port $port})"
+  else
+    echo "  [tenun-pm] '$name' gagal start — cek: tenun-pm logs $name"
+  fi
+}
+
+_stop_one() {
+  local n="$1"
+  touch "$PIDS/$n.stop"
+  local sp; sp="$(super_pid "$n")"
+  alive "$sp" && kill "$sp" 2>/dev/null || true
+  local cp; cp="$(child_pid "$n")"
+  alive "$cp" && kill "$cp" 2>/dev/null || true
+  sleep 0.3
+  alive "$cp" && kill -9 "$cp" 2>/dev/null || true
+  rm -f "$PIDS/$n.super" "$PIDS/$n.child"
+  echo "  [tenun-pm] '$n' dihentikan"
+}
+cmd_stop() {
+  local t="${1:-}"; [ -n "$t" ] || die "pakai: tenun-pm stop <nama|all>"
+  if [ "$t" = "all" ]; then for f in "$APPS"/*.conf; do [ -f "$f" ] && _stop_one "$(basename "$f" .conf)"; done; return; fi
+  [ -f "$APPS/$t.conf" ] || die "app '$t' tak ada"; _stop_one "$t"
+}
+
+cmd_restart() {
+  local t="${1:-}"; [ -n "$t" ] || die "pakai: tenun-pm restart <nama|all>"
+  if [ "$t" = "all" ]; then
+    for f in "$APPS"/*.conf; do [ -f "$f" ] && cmd_restart "$(basename "$f" .conf)"; done; return
+  fi
+  [ -f "$APPS/$t.conf" ] || die "app '$t' tak ada"
+  _stop_one "$t" >/dev/null 2>&1 || true
+  local script cwd port autorestart envs
+  script="$(conf_get "$t" script)"; cwd="$(conf_get "$t" cwd)"
+  port="$(conf_get "$t" port)"; autorestart="$(conf_get "$t" autorestart)"; envs="$(conf_get "$t" env)"
+  local args=(start "$script" --name "$t" --cwd "$cwd")
+  [ -n "$port" ] && args+=(--port "$port")
+  [ "$autorestart" = "0" ] && args+=(--no-restart)
+  if [ -n "$envs" ]; then IFS=';' read -ra kv <<< "$envs"; for e in "${kv[@]}"; do [ -n "$e" ] && args+=(--env "$e"); done; fi
+  cmd_start "${args[@]:1}"
+}
+
+cmd_delete() {
+  local t="${1:-}"; [ -n "$t" ] || die "pakai: tenun-pm delete <nama|all>"
+  if [ "$t" = "all" ]; then
+    for f in "$APPS"/*.conf; do [ -f "$f" ] || continue; local n; n="$(basename "$f" .conf)"; _stop_one "$n" >/dev/null 2>&1 || true; rm -f "$APPS/$n.conf"; echo "  [tenun-pm] '$n' dihapus"; done; return
+  fi
+  [ -f "$APPS/$t.conf" ] || die "app '$t' tak ada"
+  _stop_one "$t" >/dev/null 2>&1 || true; rm -f "$APPS/$t.conf"; echo "  [tenun-pm] '$t' dihapus"
+}
+
+cmd_list() {
+  local any=0
+  printf "%-18s %-9s %-8s %-8s %-8s %s\n" "NAMA" "STATUS" "PID" "RESTART" "UPTIME" "SKRIP"
+  for f in "$APPS"/*.conf; do
+    [ -f "$f" ] || continue; any=1
+    local n; n="$(basename "$f" .conf)"
+    local st; st="$(app_status "$n")"
+    local pid; pid="$(child_pid "$n")"; [ -n "$pid" ] && alive "$pid" || pid="-"
+    local rs; rs="$(cat "$PIDS/$n.restarts" 2>/dev/null || echo 0)"
+    local up="-"
+    if [ "$st" = "running" ] && [ -f "$PIDS/$n.started" ]; then
+      local s; s=$(( $(now) - $(cat "$PIDS/$n.started") )); up="${s}s"
+      [ "$s" -ge 60 ] && up="$((s/60))m"; [ "$s" -ge 3600 ] && up="$((s/3600))h"
+    fi
+    printf "%-18s %-9s %-8s %-8s %-8s %s\n" "$n" "$st" "$pid" "$rs" "$up" "$(conf_get "$n" script)"
+  done
+  [ "$any" = "1" ] || echo "(belum ada app — tenun-pm start <skrip.tenun>)"
+}
+
+cmd_info() {
+  local n="${1:-}"; [ -n "$n" ] || die "pakai: tenun-pm info <nama>"
+  [ -f "$APPS/$n.conf" ] || die "app '$n' tak ada"
+  echo "App: $n"; echo "  status   : $(app_status "$n")"
+  echo "  pid      : $(child_pid "$n")"; echo "  restarts : $(cat "$PIDS/$n.restarts" 2>/dev/null||echo 0)"
+  sed 's/^/  /' "$APPS/$n.conf"
+  echo "  log out  : $LOGS/$n-out.log"; echo "  log err  : $LOGS/$n-err.log"
+}
+
+cmd_logs() {
+  local n="" follow=0 lines=50
+  while [ $# -gt 0 ]; do
+    case "$1" in -f|--follow) follow=1; shift;; --lines) lines="$2"; shift 2;; *) n="$1"; shift;; esac
+  done
+  [ -n "$n" ] || die "pakai: tenun-pm logs <nama> [-f] [--lines N]"
+  local out="$LOGS/$n-out.log" err="$LOGS/$n-err.log"
+  touch "$out" "$err"
+  if [ "$follow" = "1" ]; then echo "== ikuti log '$n' (Ctrl-C berhenti) =="; tail -n "$lines" -f "$out" "$err"
+  else echo "== $n-out.log =="; tail -n "$lines" "$out"; echo "== $n-err.log =="; tail -n "$lines" "$err"; fi
+}
+
+cmd_save() {
+  : > "$DUMP"
+  for f in "$APPS"/*.conf; do [ -f "$f" ] || continue; basename "$f" .conf >> "$DUMP"; done
+  echo "  [tenun-pm] $(wc -l < "$DUMP" 2>/dev/null || echo 0) app disimpan -> $DUMP"
+}
+cmd_resurrect() {
+  [ -f "$DUMP" ] || { echo "  tak ada dump (jalankan: tenun-pm save)"; return; }
+  while read -r n; do
+    [ -n "$n" ] && [ -f "$APPS/$n.conf" ] || continue
+    [ "$(app_status "$n")" = "running" ] && continue
+    cmd_restart "$n" || true
+  done < "$DUMP"
+}
+
+cmd_startup() {
+  local unit="$HOME/.config/systemd/user/tenun-pm.service"
+  if command -v systemctl >/dev/null 2>&1; then
+    mkdir -p "$(dirname "$unit")"
+    cat > "$unit" <<UNIT
+[Unit]
+Description=tenun-pm (resurrect aplikasi Tenun)
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=$SELF resurrect
+RemainAfterExit=yes
+
+[Install]
+WantedBy=default.target
+UNIT
+    echo "  unit ditulis: $unit"
+    echo "  aktifkan boot-persistence:"
+    echo "    systemctl --user daemon-reload && systemctl --user enable tenun-pm.service"
+    echo "    sudo loginctl enable-linger $USER    # agar jalan tanpa login"
+    echo "  simpan daftar app dulu: tenun-pm save"
+  else
+    echo "  systemd tak ada. Alternatif cron @reboot:"
+    echo "    (crontab -l 2>/dev/null; echo \"@reboot $SELF resurrect\") | crontab -"
+  fi
+}
+
+case "${1:-}" in
+  __supervise) shift; supervise "$@";;
+  start) shift; cmd_start "$@";;
+  stop) shift; cmd_stop "$@";;
+  restart|reload) shift; cmd_restart "$@";;
+  delete|del|rm) shift; cmd_delete "$@";;
+  list|ls|status) cmd_list;;
+  info|show) shift; cmd_info "$@";;
+  logs|log) shift; cmd_logs "$@";;
+  save) cmd_save;;
+  resurrect) cmd_resurrect;;
+  startup) cmd_startup;;
+  -v|--version|version) echo "tenun-pm 0.1.0";;
+  *)
+    cat <<USAGE
+tenun-pm — process manager aplikasi Tenun (ala PM2)
+
+  tenun-pm start <skrip.tenun> [--name N] [--cwd DIR] [--port P] [--env K=V] [--no-restart]
+  tenun-pm stop|restart|delete <nama|all>
+  tenun-pm list                     daftar app + status/uptime/restart
+  tenun-pm info <nama>              detail satu app
+  tenun-pm logs <nama> [-f] [--lines N]
+  tenun-pm save                     simpan daftar app aktif
+  tenun-pm resurrect                jalankan ulang app dari simpanan
+  tenun-pm startup                  pasang autostart saat boot (systemd --user)
+
+State: $PM_HOME   Biner: $TENUN_BIN (set lewat env TENUN_BIN)
+USAGE
+    ;;
+esac
